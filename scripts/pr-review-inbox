@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Post finished watcher jobs to the inbox and serve the Mac app over SSH."""
+import argparse
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pr_review_watcher import controller, inbox
+
+
+def main():
+    os.umask(0o077)
+    inbox.tool_path()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state-dir", type=Path,
+                        default=Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "pr-review-watch")
+    commands = parser.add_subparsers(dest="op", required=True)
+    for op in ("list", "sync", "post", "size", "mark", "mark-local", "reopen", "delete"):
+        sub = commands.add_parser(op)
+        if op not in ("list", "sync"):
+            sub.add_argument("id", type=int)
+    args = parser.parse_args()
+    root = args.state_dir.expanduser().resolve()
+    db = controller.database(root)
+    try:
+        if args.op == "sync":
+            inbox.sync(db, root)
+            result = {"count": len(inbox.listing(db))}
+        elif args.op == "list":
+            result = inbox.listing(db)
+        elif args.op == "post":
+            row = db.execute("SELECT * FROM jobs WHERE id=?", (args.id,)).fetchone()
+            if not row:
+                raise ValueError("Unknown job ID")
+            inbox.post(db, root, row)
+            result = {"id": args.id}
+        else:
+            result = inbox.action(db, root, args.op, args.id)
+        print(json.dumps(result))
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        sys.exit(str(exc))

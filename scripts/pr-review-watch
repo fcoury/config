@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Background Slack PR reviews. Uses the existing Codex, Slack, GitHub and tmux setup."""
+import argparse
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pr_review_watcher import controller, inbox, workers
+from pr_review_watcher.slack import Slack
+
+
+def main():
+    os.umask(0o077)
+    inbox.tool_path()
+    script = Path(__file__).resolve()
+    if len(sys.argv) == 4 and sys.argv[1] == "_worker" and sys.argv[3] in workers.ROLES:
+        workers.execute(Path(sys.argv[2]), sys.argv[3])
+        return
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["preview", "run", "status"])
+    parser.add_argument("--slack-alerts", action="store_true", help="also send the legacy self-DM and reminder")
+    parser.add_argument("--state-dir", type=Path,
+                        default=Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "pr-review-watch")
+    args = parser.parse_args()
+    root = args.state_dir.expanduser().resolve()
+    if args.action == "status":
+        if not (root / "watcher.sqlite").exists():
+            print("No requests recorded")
+            return
+        with sqlite3.connect((root / "watcher.sqlite").as_uri() + "?mode=ro", uri=True) as db:
+            cursor = db.execute("SELECT value FROM meta WHERE key='cursor'").fetchone()
+            if cursor:
+                from datetime import datetime, timezone
+                last = datetime.fromtimestamp(float(cursor[0]), timezone.utc)
+                print("Last Slack scan:", last.isoformat(timespec="seconds"))
+            else:
+                print("Waiting for the first Slack scan")
+            for ts, repo, n, phase, note, folder in db.execute(
+                    "SELECT ts,repo,number,phase,note,folder FROM jobs ORDER BY ts,id"):
+                print(ts, f"{repo}#{n}", phase, note or "", folder or "")
+        return
+    if args.action == "run":
+        controller.watch(root, script, slack_alerts=args.slack_alerts)
+    else:
+        slack = Slack()
+        try:
+            controller.preview(slack)
+        finally:
+            slack.close()
+
+
+if __name__ == "__main__":
+    main()

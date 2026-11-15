@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.fcoury.ReviewInbox</string>
+<key>CFBundleDisplayName</key><string>Review Inbox</string>
+<key>CFBundleName</key><string>Review Inbox</string>
+<key>CFBundleExecutable</key><string>ReviewInbox</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.4</string>
+<key>CFBundleVersion</key><string>4</string>
+<key>CFBundleIconFile</key><string>ReviewInbox</string>
+<key>LSMinimumSystemVersion</key><string>13.0</string>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+</dict></plist>
