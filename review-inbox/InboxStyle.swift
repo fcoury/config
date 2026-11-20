@@ -47,3 +47,18 @@ struct InboxButtonStyle: ButtonStyle {
 struct Hairline: View {
     var body: some View { Rectangle().fill(InboxInk.rule).frame(height: 1) }
 }
+
+struct ActivityLabel: View {
+    let title: String
+
+    init(_ title: String) { self.title = title }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ProgressView().controlSize(.small).accessibilityHidden(true)
+            Text(title)
+        }
+        .foregroundStyle(InboxInk.muted)
+        .accessibilityElement(children: .combine)
+    }
+}

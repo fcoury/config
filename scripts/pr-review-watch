@@ -21,7 +21,7 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["preview", "run", "status"])
-    parser.add_argument("--slack-alerts", action="store_true", help="also send the legacy self-DM and reminder")
+    parser.add_argument("--slack-alerts", action="store_true", help="also send a Slack DM to yourself")
     parser.add_argument("--state-dir", type=Path,
                         default=Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "pr-review-watch")
     args = parser.parse_args()

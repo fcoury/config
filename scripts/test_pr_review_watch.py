@@ -3,9 +3,9 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
-from pr_review_watcher import controller as c, github, slack, workers
+from pr_review_watcher import controller as c, github, inbox, selection, slack, workers
 
 USER = "U123456"
 TS = "1700000000.000001"
@@ -19,6 +19,10 @@ SMOKE = {"head": HEAD, "status": "complete", "evidence": "evidence", "detail": "
          "scenarios": [{"name": "empty input", "status": "failed", "expected": "empty list", "observed": "crash"}]}
 
 
+def message(body, ts=TS, author="", parent_ts=""):
+    return slack.Message("C123", ts, body, author, parent_ts)
+
+
 class WatcherTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -27,12 +31,28 @@ class WatcherTest(unittest.TestCase):
         self.db = c.database(self.root)
         self.addCleanup(self.db.close)
         self.slack = Mock(user=USER, channel="C123")
-        self.slack.reacted.return_value = False
+        self.slack.has_checkmark.return_value = False
         self.slack.still_requested.return_value = True
+
+    def test_only_checkmarks_close_slack_requests(self):
+        for reactions, expected in [
+            ("No reactions found on this message.", False),
+            ("Reactions on message:\n:eyes: × 1\n:+1: × 2", False),
+            ("Reactions on message:\n:eyes: × 1\n:white_check_mark: × 1", True),
+            ("Reactions on message:\n:heavy_check_mark: × 2", True),
+            ("Reactions on message:\n:ballot_box_with_check: × 1", True),
+            ("Reactions on message:\n:no_checkmark: × 1", False),
+        ]:
+            with self.subTest(reactions=reactions):
+                self.slack.call.return_value = {"result": reactions}
+                self.assertEqual(slack.Slack.has_checkmark(self.slack, TS), expected)
+        self.slack.call.return_value = {"result": "Could not read reactions"}
+        with self.assertRaises(RuntimeError):
+            slack.Slack.has_checkmark(self.slack, TS)
 
     def test_mentions_and_search_wire_format(self):
         text = f"### Result 1 of 1\nChannel: #codex-pr-review (ID: C123)\nMessage_ts: {TS}\nText: \n<@{USER}|Felipe> {URL}"
-        self.assertEqual(list(slack.messages(text)), [("C123", TS, f" \n<@{USER}|Felipe> {URL}")])
+        self.assertEqual(list(slack.messages(text)), [message(f" \n<@{USER}|Felipe> {URL}")])
         self.assertEqual(slack.requests(text, USER), [("acme/app", 42)])
         for token in ("@felipe.coury", "<@U1234567>", "@channel"):
             self.assertEqual(slack.requests(f"{token} {URL}", USER), [])
@@ -48,7 +68,7 @@ class WatcherTest(unittest.TestCase):
     def test_atomic_discovery_restart_and_fifo(self):
         tagged = f"<@{USER}> {URL}"
         def broken(*args):
-            yield TS, tagged
+            yield message(tagged)
             raise RuntimeError("page two unavailable")
         self.slack.messages.side_effect = broken
         with self.assertRaises(RuntimeError):
@@ -56,16 +76,103 @@ class WatcherTest(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT count(*) FROM jobs").fetchone()[0], 0)
         self.assertIsNone(self.db.execute("SELECT * FROM meta").fetchone())
         self.slack.messages.side_effect = None
-        self.slack.messages.return_value = [(TS, tagged), ("1699999999.123456", tagged), (TS, tagged)]
+        self.slack.messages.return_value = [message(tagged), message(tagged, "1699999999.123456"), message(tagged)]
         c.poll(self.db, self.slack, 1700000001)
         self.slack.messages.assert_called_with("1699827201.000000", "1700000001.000000")
         # Restart using a fresh database connection; replay the overlap and add a reaction.
         with c.database(self.root) as restarted:
             c.poll(restarted, self.slack, 1700000005)
-            self.slack.reacted.return_value = True
+            self.slack.has_checkmark.return_value = True
             c.step(restarted, self.root, self.slack, "script", "viewer")
         rows = self.db.execute("SELECT ts,phase FROM jobs ORDER BY ts").fetchall()
         self.assertEqual([tuple(r) for r in rows], [("1699999999.123456", "skipped"), (TS, "queued")])
+
+    def test_flow_links_are_queued_and_revalidated(self):
+        flow = "https://flow.apps.openai.org/prs/Acme/App/42?view=all"
+        tagged = f"<{flow}|#42> <@{USER}> {URL} https://flow.apps.openai.org/prs/acme/app/43"
+        spoof = flow.replace("flow.apps.openai.org/", "flow.apps.openai.org.example/")
+        self.assertEqual(slack.requests(f"<@{USER}> {spoof}", USER), [])
+        self.assertEqual(slack.requests(f"<@U99999> {flow}", USER), [])
+        self.slack.messages.return_value = [message(tagged)]
+        c.poll(self.db, self.slack, 1700000001)
+        rows = self.db.execute("SELECT repo,number FROM jobs ORDER BY id").fetchall()
+        self.assertEqual([tuple(row) for row in rows], [("acme/app", 42), ("acme/app", 43)])
+
+        client = object.__new__(slack.Slack)
+        client.user = USER
+        client.messages = Mock(return_value=[message(f"<{flow}|#42> <@{USER}>")])
+        self.assertTrue(client.still_requested(TS, "acme/app", 42))
+        self.assertFalse(client.still_requested(TS, "acme/app", 43))
+
+    def test_thread_followups_inherit_request_from_same_author(self):
+        author, reply_ts = "U7890", "1700000000.000002"
+        flow = "https://flow.apps.openai.org/prs/acme/app/43"
+        text = (f"### Result 1 of 1\nChannel: #codex-pr-review (ID: C123)\n"
+                f"From: PR author (ID: {author}) \nMessage_ts: {reply_ts}\n"
+                f"Permalink: [link](https://example.slack.com/archives/C123/p1700000000000002?thread_ts={TS}&cid=C123)\n"
+                f"Text: and <{flow}|#43> {URL} https://github.com/unrelated/repo/pull/44")
+        reply, = list(slack.messages(text))
+        parent = message(f"<@{USER}> {URL}", author=author)
+        self.slack.messages.return_value = [reply, message(flow, "1700000000.000003", "UOTHER", TS)]
+        self.slack.thread_parent.return_value = parent
+        c.poll(self.db, self.slack, 1700000001)
+        rows = self.db.execute("SELECT ts,repo,number,thread_ts FROM jobs").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [(reply_ts, "acme/app", 43, TS)])
+        self.slack.thread_parent.assert_called_once_with(TS)
+
+        client = object.__new__(slack.Slack)
+        client.user = USER
+        client.messages = Mock(return_value=[reply])
+        client.thread_parent = Mock(return_value=parent)
+        self.assertTrue(client.still_requested(reply_ts, "acme/app", 43))
+        client.thread_parent.return_value = message(URL, author=author)
+        self.assertFalse(client.still_requested(reply_ts, "acme/app", 43))
+
+    def test_multiline_request_queues_each_link_in_message_order(self):
+        tagged = (f"UX review for <@{USER}> and <@U99999>\n"
+                  "• <https://github.com/acme/app/pull/44|First> - [1 of 2]\n"
+                  "• <https://github.com/acme/app/pull/43|Second> - [2 of 2]")
+        self.slack.messages.return_value = [message(tagged)]
+        c.poll(self.db, self.slack, 1700000001)
+        with patch.object(github, "eligibility", return_value=(None, "ready to merge")):
+            c.step(self.db, self.root, self.slack, "script", "viewer")
+        rows = self.db.execute("SELECT number,phase FROM jobs ORDER BY ts,id")
+        self.assertEqual([tuple(row) for row in rows], [(44, "skipped"), (43, "queued")])
+
+    def test_multi_pr_assignments_are_scoped_to_each_bullet(self):
+        text = (f"Enable concurrent CLI summaries:\n"
+                f"• <{URL}|#42> - [1 of 2] summaries by default - <@U99999> or <@U88888>\n"
+                f"• <{URL[:-2]}43|#43> - [2 of 2] default TUI summaries to Auto - <@U77777> or <@{USER}>")
+        self.slack.messages.return_value = [message(text)]
+        with patch.object(selection, "model_decisions") as model:
+            c.poll(self.db, self.slack, 1700000001)
+        model.assert_not_called()
+        self.assertEqual([tuple(r) for r in self.db.execute("SELECT number,phase FROM jobs")], [(43, "queued")])
+
+    def test_ambiguous_selection_is_durable_and_explicit_choice_queues_only_one(self):
+        text = f"<@{USER}> please take the terminal part; <@U99999> takes the rest.\n{URL}\n{URL[:-2]}43"
+        self.slack.messages.return_value = [message(text)]
+        with patch.object(selection, "model_decisions", side_effect=ValueError("timeout")) as model:
+            c.poll(self.db, self.slack, 1700000001)
+            c.poll(self.db, self.slack, 1700000002)
+        model.assert_called_once()
+        item, = inbox.listing(self.db, live_root=self.root)
+        self.assertEqual([x["number"] for x in item["selection"]["options"]], [42, 43])
+        with self.assertRaisesRegex(ValueError, "changed"):
+            selection.choose(self.db, item["id"], dict(revision="stale", choices=[2]))
+        selection.choose(self.db, item["id"], dict(revision=item["selection"]["revision"], choices=[2]))
+        c.poll(self.db, self.slack, 1700000003)
+        self.assertEqual([tuple(r) for r in self.db.execute("SELECT number,phase FROM jobs ORDER BY id")],
+                         [(42, "skipped"), (43, "queued")])
+
+    def test_model_can_select_individual_pr_and_replay_uses_cached_decision(self):
+        text = f"<@{USER}> take the terminal part; <@U99999> takes the rest.\n{URL}\n{URL[:-2]}43"
+        self.slack.messages.return_value = [message(text)]
+        with patch.object(selection, "model_decisions", return_value={1: ["skip", "rest"], 2: ["review", "terminal part"]}) as model:
+            c.poll(self.db, self.slack, 1700000001)
+            c.poll(self.db, self.slack, 1700000002)
+        model.assert_called_once()
+        self.assertEqual([tuple(r) for r in self.db.execute("SELECT number,phase FROM jobs")], [(43, "queued")])
 
     def test_edited_request_drops_tag(self):
         self.slack.still_requested.return_value = False
@@ -73,6 +180,24 @@ class WatcherTest(unittest.TestCase):
             _, reason = c.gate(self.slack, {"ts": TS, "repo": "acme/app", "number": 42})
         self.assertEqual(reason, "request removed or edited")
         github_check.assert_not_called()
+
+    def test_shared_request_runs_both_unreviewed_prs_in_message_order(self):
+        tagged = f"<@{USER}>\n{URL}\nhttps://github.com/acme/app/pull/41"
+        self.slack.messages.return_value = [message(tagged)]
+        c.poll(self.db, self.slack, 1700000001)
+        mergeable = {**PR, "mergeStateStatus": "UNSTABLE", "reviewDecision": None}
+        review = {"findings": [], "status": "complete"}
+        with patch.object(github, "snapshot", return_value=mergeable), \
+                patch.object(github, "api", return_value=[]), \
+                patch.object(github, "checkout"), \
+                patch.object(c.workers, "result_or_start", side_effect=[review, SMOKE] * 2), \
+                patch.object(github, "draft", return_value=(0, 0, [])) as draft:
+            self.assertEqual(github.eligibility("acme/app", 42)[1], "ready to merge")
+            for _ in range(2):
+                c.step(self.db, self.root, self.slack, "script", "viewer")
+            self.assertEqual([call.args[1] for call in draft.call_args_list], [42, 41])
+        self.assertEqual([row[0] for row in self.db.execute("SELECT phase FROM jobs ORDER BY id")],
+                         ["notify", "notify"])
 
     def test_github_gate(self):
         with patch.object(github, "snapshot", side_effect=github.PullRequestMissing("PR missing")):
@@ -190,7 +315,7 @@ class WatcherTest(unittest.TestCase):
                 patch.object(github, "draft") as draft:
             self.assertTrue(c.step(self.db, self.root, self.slack, "script", "viewer"))
             self.assertEqual(self.db.execute("SELECT phase FROM jobs").fetchone()[0], "queued")
-            self.slack.reacted.return_value = True
+            self.slack.has_checkmark.return_value = True
             c.step(self.db, self.root, self.slack, "script", "viewer")
             draft.assert_not_called()
 
@@ -219,53 +344,24 @@ class WatcherTest(unittest.TestCase):
         self.slack.find_dm.return_value = "message_ts:" + TS
         c.deliver(self.db, self.slack, 421)
         self.assertEqual(self.slack.notify.call_count, 1)
-        self.slack.remind.assert_called_once()
-        reminder = self.slack.remind.call_args.args[0]
-        self.assertEqual(reminder.splitlines()[-3:], [
-            "GitHub PR: https://github.com/acme/app/pull/42",
-            "Flow: https://flow.apps.openai.org/prs/acme/app/42",
-            "Slack request: https://openai.enterprise.slack.com/archives/C123/p1700000000000001"])
-        self.assertIn("DM with yourself", reminder)
         dm = self.slack.notify.call_args.args[0]
-        links = " · ".join(f"[{label}]({url})" for label, url in
-                           (line.split(": ", 1) for line in reminder.splitlines()[-3:]))
-        self.assertEqual(dm.splitlines()[-2], links)
+        self.assertEqual(dm.splitlines()[-2], " · ".join([
+            "[GitHub PR](https://github.com/acme/app/pull/42)",
+            "[Flow](https://flow.apps.openai.org/prs/acme/app/42)",
+            "[Slack request](https://openai.enterprise.slack.com/archives/C123/p1700000000000001)"]))
         self.assertTrue(dm.splitlines()[-1].startswith("PR review ref "))
+        self.assertEqual(self.slack.mock_calls, [call.notify(dm), call.find_dm(dm.splitlines()[-1], 240)])
         self.assertEqual(self.db.execute("SELECT phase FROM jobs").fetchone()[0], "done")
 
-    def test_reminder_retry_keeps_dm_receipt_and_ambiguous_send_is_not_duplicated(self):
-        self.db.execute("INSERT INTO jobs(ts,repo,number,phase,head,note) VALUES(?,?,42,'notify',?,?)",
+    def test_existing_dm_receipt_finishes_without_contacting_slack(self):
+        self.db.execute("""INSERT INTO jobs(ts,repo,number,phase,head,note,receipt)
+                           VALUES(?,?,42,'notify',?,?,'dm-receipt')""",
                         (TS, "acme/app", HEAD, "Review complete"))
         self.db.commit()
-        self.slack.notify.return_value = "dm-receipt"
-        self.slack.remind.side_effect = [slack.SlackRejected("ratelimited"), RuntimeError("response lost")]
-        for now in [300, 421, 542]:
-            c.deliver(self.db, self.slack, now)
-        self.slack.notify.assert_called_once()
-        self.slack.find_dm.assert_not_called()
-        self.assertEqual(self.slack.remind.call_count, 2)
+        c.deliver(self.db, self.slack, 300)
+        self.assertEqual(self.slack.mock_calls, [])
         self.assertEqual(tuple(self.db.execute("SELECT phase,receipt FROM jobs").fetchone()),
-                         ("reminder_unconfirmed", "dm-receipt"))
-
-    def test_reminder_uses_technical_and_checks_slack_confirmation(self):
-        client = object.__new__(slack.Slack)
-        client.user = USER
-        client.names = {"slack_create_reminder": "slack.slack_create_reminder"}
-        client.thread = "test-thread"
-        client.rpc = Mock(side_effect=[
-            {"content": [{"text": "Action completed."}],
-             "structuredContent": {"ok": True, "reminder": {"user": USER, "id": "Rm123"}}},
-            {"isError": True, "structuredContent": {"ok": False, "error": "ratelimited"}},
-            {"content": [{"text": "{}"}]}])
-        client.remind("review and links")
-        params = client.rpc.call_args.args[1]
-        self.assertEqual(params["tool"], "slack.slack_create_reminder")
-        self.assertEqual(params["arguments"], {
-            "team_id": "T0BQTNSUF", "time": "in 1 minute", "text": "review and links"})
-        with self.assertRaises(slack.SlackRejected):
-            client.remind("retry later")
-        with self.assertRaisesRegex(RuntimeError, "did not confirm"):
-            client.remind("unknown outcome")
+                         ("done", "dm-receipt"))
 
     def test_workers_invoke_distinct_skills_and_surface_failure(self):
         (self.root / "job.json").write_text(json.dumps({"url": URL, "head": HEAD, "base": BASE}))

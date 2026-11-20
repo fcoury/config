@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -10,7 +11,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pr_review_watcher import controller, inbox
+from pr_review_watcher import controller, inbox, selection, service
 
 
 def main():
@@ -20,19 +21,44 @@ def main():
     parser.add_argument("--state-dir", type=Path,
                         default=Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "pr-review-watch")
     commands = parser.add_subparsers(dest="op", required=True)
-    for op in ("list", "sync", "post", "size", "mark", "mark-local", "reopen", "delete"):
+    for op in ("list", "sync", "choose-prs", "post", "size", "mark", "mark-local", "ignore", "reopen", "clean", "delete",
+               "force-clean", "force-delete", "retry", "review-latest", "head-status", "replace-draft", "suggest", "submit", "findings", "draft-findings", "open-codex"):
         sub = commands.add_parser(op)
+        if op == "list":
+            sub.add_argument("--include-processing", action="store_true")
         if op not in ("list", "sync"):
             sub.add_argument("id", type=int)
+    for op in ("watcher-status", "watcher-start", "watcher-stop"):
+        commands.add_parser(op)
+    commands.add_parser("backfill-authors")
+    commands.add_parser("find-pr")
+    attach = commands.add_parser("attach-codex")
+    attach.add_argument("session")
     args = parser.parse_args()
     root = args.state_dir.expanduser().resolve()
+    if args.op.startswith("watcher-"):
+        print(json.dumps(service.control(root, args.op)))
+        return
+    if args.op == "attach-codex":
+        if not re.fullmatch(r"review-[a-f0-9]{20}", args.session):
+            raise ValueError("Invalid review session.")
+        os.execvp("tmux", ["tmux", "-L", "review-inbox", "attach-session", "-t", "=" + args.session])
     db = controller.database(root)
     try:
         if args.op == "sync":
             inbox.sync(db, root)
             result = {"count": len(inbox.listing(db))}
         elif args.op == "list":
-            result = inbox.listing(db)
+            result = inbox.listing(db, live_root=root if args.include_processing else None)
+        elif args.op == "choose-prs":
+            result = selection.choose(db, args.id, read_request())
+        elif args.op == "backfill-authors":
+            result = inbox.backfill_authors(db)
+        elif args.op == "find-pr":
+            request = read_request()
+            if not isinstance(request.get("url"), str) or type(request.get("queue")) is not bool:
+                raise ValueError("Expected a GitHub pull request URL.")
+            result = inbox.find_pr(db, request["url"], queue=request["queue"])
         elif args.op == "post":
             row = db.execute("SELECT * FROM jobs WHERE id=?", (args.id,)).fetchone()
             if not row:
@@ -40,10 +66,18 @@ def main():
             inbox.post(db, root, row)
             result = {"id": args.id}
         else:
-            result = inbox.action(db, root, args.op, args.id)
+            request = read_request() if args.op in ("submit", "draft-findings", "open-codex", "ignore", "review-latest", "replace-draft") else None
+            result = inbox.action(db, root, args.op, args.id, request)
         print(json.dumps(result))
     finally:
         db.close()
+
+
+def read_request():
+    request = json.loads(sys.stdin.buffer.read(300001))
+    if not isinstance(request, dict):
+        raise ValueError("Expected a review request.")
+    return request
 
 
 if __name__ == "__main__":

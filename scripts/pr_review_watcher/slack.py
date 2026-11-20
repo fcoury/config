@@ -5,13 +5,32 @@ import re
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
+
+from . import selection
 
 CHANNEL = "codex-pr-review"
 USERNAME = "felipe.coury"
-TECHNICAL_TEAM = "T0BQTNSUF"
-PR = re.compile(r"https://github\.com/([A-Za-z0-9_-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)(?=$|[/?#>|)\s.,\]])")
+CHECKMARK_REACTIONS = {
+    "white_check_mark", "heavy_check_mark", "ballot_box_with_check", "checkmark", "check_mark",
+    "✅", "✔", "☑",
+}
+REPO = r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+"
+PR = re.compile(
+    rf"https://(?:github\.com/({REPO})/pull/|flow\.apps\.openai\.org/prs/({REPO})/)"
+    r"([1-9][0-9]*)(?=$|[/?#>|)\s.,\]])"
+)
 TS = r"[0-9]{10}\.[0-9]{6}"
+
+
+@dataclass(frozen=True)
+class Message:
+    channel: str
+    ts: str
+    body: str
+    author: str = ""
+    parent_ts: str = ""
 
 
 class SlackRejected(RuntimeError):
@@ -114,9 +133,9 @@ class Slack:
         seen = set()
         while True:
             page = self.call("search_public_and_private", opts)
-            for channel, ts, body in messages(page["results"]):
-                if channel == self.channel and start <= ts <= end:
-                    yield ts, body
+            for message in messages(page["results"]):
+                if message.channel == self.channel and start <= message.ts <= end:
+                    yield message
             cursor = next_cursor(page, seen)
             if not cursor:
                 return
@@ -138,21 +157,47 @@ class Slack:
                 return None
             opts["cursor"] = cursor
 
+    def thread_parent(self, ts):
+        if "slack_read_thread" not in self.names:
+            raise RuntimeError("Existing Slack connection lacks slack_read_thread")
+        try:
+            result = self.call("read_thread", {"channel_id": self.channel, "message_ts": ts,
+                                               "limit": 1, "include_structured_content": True})
+        except SlackRejected as exc:
+            if re.search(r"\b(?:thread_not_found|message_not_found)\b", str(exc)):
+                return None
+            raise
+        data = result.get("slack_data", {})
+        if data.get("channel_id") != self.channel or not isinstance(data.get("messages"), list):
+            raise RuntimeError("Unexpected structured Slack thread response")
+        for item in data["messages"]:
+            if item.get("ts") == ts and isinstance(item.get("text"), str):
+                return Message(self.channel, ts, item["text"], item.get("user") or "")
+        return None
+
+    selection_db = None
+
     def still_requested(self, ts, repo, number):
         # Search bounds are rounded by Slack. Match the original fractional TS
         # locally, including when the request is a thread reply.
         second = int(ts.split(".")[0])
-        for message_ts, body in self.messages(f"{second-1:.6f}", f"{second+2:.6f}"):
-            if message_ts == ts:
-                return (repo, number) in requests(body, self.user)
+        for message in self.messages(f"{second-1:.6f}", f"{second+2:.6f}"):
+            if message.ts == ts:
+                links, _, uncertain = request_decision(self, message, {}, self.selection_db, [0])
+                if (repo, number) in uncertain:
+                    return None
+                return (repo, number) in links
         return False
 
-    def reacted(self, ts):
+    def has_checkmark(self, ts):
         result = self.call("get_reactions", {"channel_id": self.channel, "message_ts": ts})["result"]
         if result.strip().lower() == "no reactions found on this message.":
             return False
-        if result.startswith("Reactions on message:") and re.search(r":[^:\n]+: × [1-9]\d*", result):
-            return True
+        if result.startswith("Reactions on message:"):
+            names = re.findall(r":([^:\s]+): × [1-9]\d*", result)
+            if names:
+                return any(name.lower().replace("-", "_").removesuffix("\ufe0f") in CHECKMARK_REACTIONS
+                           for name in names)
         raise RuntimeError("Unrecognized Slack reaction response")
 
     def checkmark(self, ts):
@@ -175,15 +220,6 @@ class Slack:
         if not link:
             raise RuntimeError("Slack DM did not return a message permalink")
         return link[0]
-
-    def remind(self, message):
-        reply = self.call("create_reminder", {"team_id": TECHNICAL_TEAM, "time": "in 1 minute",
-                                               "text": message})
-        if reply.get("ok") is False:
-            raise SlackRejected(str(reply.get("error", "Reminder rejected")))
-        reminder = reply.get("reminder", {})
-        if not (reply.get("ok") and reminder.get("user") == self.user and reminder.get("id")):
-            raise RuntimeError("Slack did not confirm the personal reminder")
 
 
 def next_cursor(page, seen):
@@ -216,11 +252,47 @@ def messages(text):
         headers, sep, body = part.partition("\nText:")
         if not sep:
             raise RuntimeError("Slack result has no message body")
-        yield (field(headers, r"^Channel: [^\n]+ \(ID: ([A-Z0-9]+)\)$"),
-               field(headers, rf"^Message_ts: ({TS})$"), body)
+        permalink = re.search(r"^Permalink: ([^\n]+)$", headers, re.M)
+        parent = re.search(rf"[?&]thread_ts=({TS})(?=[&)#]|$)", permalink[1]) if permalink else None
+        author = re.search(r"^From: [^\n]* \(ID: ([UW][A-Z0-9]+)\)[ \t]*$", headers, re.M)
+        yield Message(field(headers, r"^Channel: [^\n]+ \(ID: ([A-Z0-9]+)\)$"),
+                      field(headers, rf"^Message_ts: ({TS})$"), body,
+                      author[1] if author else "", parent[1] if parent else "")
+
+
+def pr_links(body):
+    return list(dict.fromkeys(
+        ((github_repo or flow_repo).lower(), int(number))
+        for github_repo, flow_repo, number in PR.findall(body)
+    ))
 
 
 def requests(body, user):
-    if re.search(r"<@" + re.escape(user) + r"(?:\|[^>\n]+)?>", body):
-        return list(dict.fromkeys((repo.lower(), int(number)) for repo, number in PR.findall(body)))
-    return []
+    candidates = pr_links(body)
+    return [pr for pr in candidates if selection.classify(body, user, candidates, pr_links).get(pr)]
+
+
+def request_decision(slack, message, parents, db=None, budget=None):
+    links = pr_links(message.body)
+    if not links:
+        return [], None, []
+    mentions = selection.MENTION.findall(message.body)
+    if mentions:
+        selected, uncertain = selection.resolve(message, slack.user, links, pr_links, db, budget)
+        return selected, message.parent_ts or None, uncertain
+    if not message.author or not message.parent_ts or message.parent_ts >= message.ts:
+        return [], None, []
+    if message.parent_ts not in parents:
+        parents[message.parent_ts] = slack.thread_parent(message.parent_ts)
+    parent = parents[message.parent_ts]
+    if parent is None or parent.author != message.author:
+        return [], None, []
+    original, _ = selection.resolve(parent, slack.user, pr_links(parent.body), pr_links, db, budget)
+    repos = {repo for repo, _ in original}
+    all_original = set(pr_links(parent.body))
+    return [link for link in links if link[0] in repos and link not in all_original], parent.ts, []
+
+
+def request_links(slack, message, parents):
+    selected, parent, _ = request_decision(slack, message, parents, budget=[0])
+    return selected, parent

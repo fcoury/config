@@ -42,7 +42,7 @@ enum InboxTextSize: Int, CaseIterable {
 @MainActor
 final class DisplayPreferences: NSObject, ObservableObject, NSMenuItemValidation {
     private let defaults: UserDefaults
-    private(set) var appearance: InboxAppearance
+    @Published private(set) var appearance: InboxAppearance
     @Published private(set) var textSize: InboxTextSize
 
     init(defaults: UserDefaults = .standard) {
@@ -84,12 +84,16 @@ final class DisplayPreferences: NSObject, ObservableObject, NSMenuItemValidation
 
     @objc private func chooseAppearance(_ sender: NSMenuItem) {
         guard let value = InboxAppearance(rawValue: sender.title) else { return }
+        setAppearance(value)
+    }
+
+    func setAppearance(_ value: InboxAppearance) {
         appearance = value
         defaults.set(value.rawValue, forKey: "DisplayAppearance")
         NSApp.appearance = value.native
     }
 
-    private func setSize(_ value: InboxTextSize?) {
+    func setSize(_ value: InboxTextSize?) {
         guard let value else { return }
         textSize = value
         defaults.set(value.rawValue, forKey: "InboxTextSize")
