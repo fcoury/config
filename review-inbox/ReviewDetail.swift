@@ -56,7 +56,10 @@ struct ReviewDetail: View {
     @ViewBuilder private var links: some View {
         source("GitHub PR", symbol: "chevron.left.forwardslash.chevron.right", url: item.github)
         source("Flow", symbol: "square.2.layers.3d", url: item.flow)
-        source("Slack request", symbol: "bubble.left", url: item.slack)
+        Button { item.openRequest() } label: {
+            Label("Slack request", systemImage: "bubble.left")
+        }
+        .font(size.controlFont).buttonStyle(.plain).foregroundStyle(InboxInk.accent)
     }
 
     private func source(_ label: String, symbol: String, url: URL) -> some View {

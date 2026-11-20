@@ -77,6 +77,12 @@ struct InboxView: View {
                                         requestRow(item)
                                     }
                                     .buttonStyle(.plain)
+                                    .simultaneousGesture(TapGesture(count: 2).onEnded {
+                                        item.openRequest()
+                                    })
+                                    .accessibilityAction(named: Text("Open Slack request")) {
+                                        item.openRequest()
+                                    }
                                     .onHover { inside in
                                         if inside { hovered = item.id }
                                         else if hovered == item.id { hovered = nil }

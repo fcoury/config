@@ -13,6 +13,15 @@ struct Review: Codable, Identifiable {
     let github, flow, slack: URL
     let reviewed, checked: Bool
 
+    @MainActor
+    func openRequest() {
+        if let desktopLink = SlackRequestLink.desktopURL(for: slack),
+           NSWorkspace.shared.open(desktopLink) {
+            return
+        }
+        NSWorkspace.shared.open(slack)
+    }
+
     var incomplete: Bool { !note.hasPrefix("Review complete") }
     var reportedFindings: Int? {
         // Blocked historical workers also emitted an empty findings array.
@@ -29,6 +38,36 @@ struct Review: Codable, Identifiable {
         if blocked > 0 { return "\(count) · \(blocked) smoke blocked" }
         if smoke.isEmpty { return "\(count) · No smoke results" }
         return "\(count) · \(smoke.count) smoke passed"
+    }
+}
+
+enum SlackRequestLink {
+    private static let workspaceID = "T0BQTNSUF"
+
+    static func desktopURL(for permalink: URL) -> URL? {
+        guard let source = URLComponents(url: permalink, resolvingAgainstBaseURL: false),
+              source.scheme == "https",
+              let host = source.host?.lowercased(),
+              ["openai.slack.com", "openai.enterprise.slack.com"].contains(host) else { return nil }
+        let path = source.path.split(separator: "/")
+        guard path.count == 3, path[0] == "archives",
+              path[1].range(of: #"^[CGD][A-Z0-9]+$"#, options: .regularExpression) != nil,
+              path[2].range(of: #"^p[0-9]{16}$"#, options: .regularExpression) != nil else { return nil }
+        let digits = path[2].dropFirst()
+        let timestamp = "\(digits.prefix(10)).\(digits.suffix(6))"
+        let parent = source.queryItems?.first { $0.name == "thread_ts" }?.value ?? timestamp
+        guard parent.range(of: #"^[0-9]{10}\.[0-9]{6}$"#, options: .regularExpression) != nil else { return nil }
+
+        var desktop = URLComponents()
+        desktop.scheme = "slack"
+        desktop.host = "channel"
+        desktop.queryItems = [
+            URLQueryItem(name: "team", value: workspaceID),
+            URLQueryItem(name: "id", value: String(path[1])),
+            URLQueryItem(name: "message", value: timestamp),
+            URLQueryItem(name: "thread_ts", value: parent)
+        ]
+        return desktop.url
     }
 }
 
