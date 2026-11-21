@@ -45,6 +45,12 @@ swap_pane_up = "prefix+shift+k"
 swap_pane_right = ["prefix+}", "prefix+shift+l"]
 resize_mode = "prefix+r"
 
+[[keys.command]]
+key = "prefix+!"
+type = "shell"
+command = '"$HERDR_BIN_PATH" pane move "$HERDR_ACTIVE_PANE_ID" --new-tab --focus'
+description = "Move pane to a new tab"
+
 [ui]
 # Use shared internal dividers like tmux instead of boxed panes with gaps.
 pane_borders = "auto"
