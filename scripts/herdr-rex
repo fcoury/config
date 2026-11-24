@@ -1,0 +1,697 @@
+#!/usr/bin/env python3
+"""Preview or recreate running local Herdr workspaces as Rex tabs."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import textwrap
+import time
+import unicodedata
+from uuid import UUID
+
+
+ERRORS = (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired)
+DEFAULT_HOME = Path.home() / ".codex"
+BASE32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+STATUS_ID = re.compile(r"[│|]\s*Session:\s+([0-9a-f-]{36})\s*[│|]")
+SESSION_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def run(*args, allow_empty=False):
+    result = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=15)
+    if result.returncode and not (allow_empty and result.returncode == 1 and not result.stderr.strip()):
+        raise RuntimeError(result.stderr.strip() or f"{args[0]} exited with {result.returncode}")
+    return result.stdout
+
+
+def herdr(session, *args):
+    return json.loads(run("herdr", "--session", session, *args))["result"]
+
+
+def rex(*args):
+    return json.loads(run("rex", "--autostart=false", *args, "--json"))
+
+
+def public_id(value):
+    if value < 32:
+        return BASE32[value]
+    return public_id(value // 32) + BASE32[value % 32]
+
+
+def open_files(pids):
+    """Batch lsof calls and avoid blocking macOS mount lookups."""
+    files = defaultdict(set)
+    if pids:
+        pid = None
+        for line in run("lsof", "-b", "-w", "-nP", "-a", "-p", ",".join(map(str, sorted(pids))),
+                        "-Fn", allow_empty=True).splitlines():
+            if line.startswith("p"):
+                pid = int(line[1:])
+            elif line.startswith("n/") and pid is not None:
+                path = Path(line[1:])
+                if path.name.startswith("rollout-") or path.parent.name == "thread-writer-locks":
+                    files[pid].add(path)
+    return files
+
+
+@dataclass(frozen=True)
+class Thread:
+    id: str
+    home: Path
+
+
+def rollout_thread(path):
+    """Return the resumable CLI thread in a standard Codex rollout path."""
+    plain = path.with_suffix("") if path.suffix == ".zst" else path
+    if not plain.match("sessions/*/*/*/rollout-*.jsonl"):
+        return None
+    if path.suffix == ".zst":
+        if not shutil.which("zstd"):
+            raise ValueError("zstd is needed to read compressed Codex rollouts")
+        with subprocess.Popen(["zstd", "-dc", "--", str(path)], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as decompress:
+            try:
+                header = decompress.stdout.readline(1024 * 1024)
+            finally:
+                decompress.terminate()
+    else:
+        with path.open("rb") as handle:
+            header = handle.readline(1024 * 1024)
+    if not header:
+        return None
+    event = json.loads(header)
+    if event["type"] != "session_meta" or event["payload"].get("source") != "cli":
+        return None
+    thread_id = str(UUID(event["payload"]["id"]))
+    if not re.search(rf"-{thread_id}(?:_{SESSION_ID.pattern})?\.jsonl$", plain.name):
+        raise ValueError(f"rollout filename and metadata disagree for {thread_id}")
+    return Thread(thread_id, path.parents[4].resolve())
+
+
+def find_thread(thread_id, homes):
+    thread_id = str(UUID(thread_id))
+    threads = {thread for home in homes for path in
+               (home / "sessions").glob(f"*/*/*/rollout-*-{thread_id}*.jsonl*")
+               if (thread := rollout_thread(path)) and thread.id == thread_id}
+    if len(threads) != 1:
+        raise ValueError(f"expected one local rollout for {thread_id}, found {len(threads)}")
+    return threads.pop()
+
+
+def resolve_thread(session, pane_id, process, paths, reference, override):
+    if override and override.startswith("/"):
+        thread = rollout_thread(Path(override).resolve())
+        if thread is None:
+            raise ValueError("override must point to a local CLI rollout")
+        return thread, "override"
+
+    threads = {thread for path in paths if (thread := rollout_thread(path))}
+    homes = {thread.home for thread in threads}
+    homes.update(path.parent.parent for path in paths if path.parent.name == "thread-writer-locks")
+    homes.update((DEFAULT_HOME, Path(os.environ.get("CODEX_HOME", DEFAULT_HOME)).expanduser()))
+
+    if override:
+        return find_thread(override, homes), "override"
+    if len(threads) == 1:
+        return threads.pop(), "open rollout"
+
+    if process:
+        # /status can expose the active ID for a daemon-backed client or a
+        # process that has several CLI rollouts open. Read only the visible UI.
+        visible = run("herdr", "--session", session, "pane", "read", pane_id,
+                      "--source", "visible", "--lines", "100")
+        if status_ids := set(STATUS_ID.findall(visible)):
+            if len(status_ids) == 1:
+                return find_thread(status_ids.pop(), homes), "visible /status"
+    if not process and reference and reference.get("agent") == "codex" and reference.get("kind") == "id":
+        return find_thread(reference["value"], homes), "saved reference"
+
+    if process and not threads:
+        argv = process.get("argv", [])
+        if "resume" in argv[1:]:
+            resume_args = argv[argv.index("resume", 1) + 1:]
+            # Herdr's auto-resume puts the working directory before the ID.
+            if resume_args and resume_args[0] in ("-C", "--cd"):
+                resume_args = resume_args[2:]
+            if resume_args and SESSION_ID.fullmatch(resume_args[0]):
+                return find_thread(resume_args[0], homes), "launch ID (check if thread switched)"
+
+    if threads:
+        raise ValueError(f"{len(threads)} open CLI rollouts; show /status or supply --thread")
+    raise ValueError("no exact resumable ID; show /status or supply --thread")
+
+
+@dataclass
+class Pane:
+    key: str
+    cwd: str
+    thread: Thread | None = None
+    evidence: str = ""
+    issue: str = ""
+    working: bool = False
+
+
+@dataclass
+class Tab:
+    key: str
+    label: str
+    layout: dict
+    panes: dict[str, Pane]
+    workspace_label: str = ""
+
+
+def workspace_key(tab_key):
+    return tab_key.rsplit(":t", 1)[0]
+
+
+def count(n, noun):
+    return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
+
+
+def cell_width(text):
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1
+               for c in text)
+
+
+def picker_table(workspaces, columns):
+    rows = []
+    for key, (name, tabs, panes) in workspaces.items():
+        if not key.isprintable():
+            raise ValueError(f"invalid workspace ID {key!r}")
+        name = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", name).split()) or "(unnamed)"
+        rows.append((key, name, tabs, panes))
+    name_width = max(len("Workspace"), max(cell_width(name) for _, name, *_ in rows))
+    tabs_width = max(4, max(len(str(t)) for _, _, t, _ in rows))
+    panes_width = max(5, max(len(str(p)) for _, _, _, p in rows))
+    header = f"{'Workspace':<{name_width}}  {'Tabs':>{tabs_width}}  {'Panes':>{panes_width}}  Source ID"
+    # Leave room for fzf's pointer and scrollbar. Allow an unusually long
+    # session ID to wrap without forcing every workspace onto two lines.
+    id_width = min(12, max(cell_width(key) for key, *_ in rows))
+    stacked = len(header) - len("Source ID") + max(len("Source ID"), id_width) + 3 > columns
+    records = []
+    for key, name, tabs, panes in rows:
+        if stacked:
+            details = f"{key}  ·  {count(tabs, 'tab')}  ·  {count(panes, 'pane')}"
+            display = color(name, "1") + "\n  " + color(details, "2")
+        else:
+            gap = " " * (name_width - cell_width(name))
+            display = (color(name, "1") + gap + f"  {tabs:>{tabs_width}}  {panes:>{panes_width}}  "
+                       + color(key, "2"))
+        # fzf returns the hidden key, independent of styling and layout.
+        records.append(f"{key}\t{display}\0")
+    return ("" if stacked else header), "".join(records)
+
+
+def select_workspace(args, workspaces):
+    """Select by stable session/workspace ID before inspecting individual panes."""
+    if not args.pick and args.workspace is None:
+        return None
+    if not workspaces:
+        raise ValueError("no Herdr workspaces available")
+    if args.pick:
+        if not shutil.which("fzf"):
+            raise ValueError("--pick requires fzf. Use --workspace SESSION/ID to select directly.")
+        header, records = picker_table(workspaces, shutil.get_terminal_size().columns)
+        action = "Migrate" if args.apply else "Preview"
+        result = subprocess.run(
+            ["fzf", "--no-multi", "--no-select-1", "--height=~60%", "--layout=reverse",
+             "--read0", "--delimiter=\t", "--with-nth=2..", "--accept-nth=1",
+             "--ansi", "--highlight-line", "--pointer=›", "--gutter= ", "--info=inline-right",
+             "--wrap=word", "--wrap-sign=  ", f"--prompt={action} workspace › ",
+             f"--header={header}" if header else "--no-header", f"--footer=Enter {action.lower()}   Esc cancel"],
+            input=records, text=True, stdout=subprocess.PIPE)
+        if result.returncode in (1, 130):
+            raise SystemExit(result.returncode)
+        key = result.stdout.removesuffix("\n")
+        if result.returncode or key not in workspaces:
+            raise ValueError("fzf did not return a single workspace")
+        return key
+    if args.workspace in workspaces:
+        return args.workspace
+    matches = [key for key, (name, _, _) in workspaces.items() if name == args.workspace]
+    if len(matches) > 1:
+        raise ValueError(f"ambiguous workspace {args.workspace!r}. Use one of {', '.join(matches)}")
+    if not matches:
+        raise ValueError(f"unknown workspace {args.workspace!r}. Use --pick to see available workspaces.")
+    return matches[0]
+
+
+def color(text, style):
+    if sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb":
+        return f"\033[{style}m{text}\033[0m"
+    return text
+
+
+def line(text, *, style=None, indent="", continuation=None):
+    # Keep piped records on one line and wrap before adding ANSI escapes.
+    if sys.stdout.isatty():
+        width = shutil.get_terminal_size().columns
+        text = textwrap.fill(text, width=max(1, width), initial_indent=indent,
+                             subsequent_indent=continuation if continuation is not None else indent,
+                             break_on_hyphens=False, break_long_words=False)
+    else:
+        text = indent + text
+    print(color(text, style) if style else text, flush=True)
+
+
+def issue_summary(issue):
+    reason = issue.removesuffix("; show /status or supply --thread")
+    if reason == "no exact resumable ID":
+        return "Missing ID"
+    if reason.endswith(" open CLI rollouts"):
+        return reason.replace(" open CLI rollouts", " possible IDs")
+    return reason
+
+
+def show_issues(tabs):
+    rows = [(pane.key, issue_summary(pane.issue), tab.label)
+            for tab in tabs for pane in tab.panes.values() if pane.issue]
+    rows.sort(key=lambda row: (row[1] != "Missing ID", row[1]))
+    key_width = max(len("Herdr pane"), max(len(key) for key, _, _ in rows))
+    reason_width = max(len("Issue"), max(len(reason) for _, reason, _ in rows))
+    print()
+    if not sys.stdout.isatty():
+        # Preserve the UNRESOLVED marker for grep/rg filters.
+        for key, reason, label in rows:
+            print(f"UNRESOLVED  {key:<{key_width}}  {reason}  {label}")
+        return
+    width = shutil.get_terminal_size().columns
+    if key_width + reason_width + max(len(label) for _, _, label in rows) + 4 <= width:
+        line(f"{'Herdr pane':<{key_width}}  {'Issue':<{reason_width}}  Rex tab", style="1")
+        for key, reason, label in rows:
+            print(f"{key:<{key_width}}  {color(reason.ljust(reason_width), '33')}  {label}")
+    else:
+        line("Unresolved panes", style="1")
+        for key, reason, label in rows:
+            line(f"{key}  {reason}", style="33", continuation="  ")
+            line(label, indent="  ")
+
+
+def show_details(tabs):
+    for tab in tabs:
+        print()
+        line(f"{tab.label}  ({tab.key})", style="1")
+        for pane in tab.panes.values():
+            kind = "shell"
+            if pane.issue:
+                kind = issue_summary(pane.issue)
+            elif pane.thread:
+                kind = "Codex · " + pane.evidence.removesuffix(" (check if thread switched)")
+            if pane.working:
+                kind += " · active turn"
+            line(f"{pane.key}  {kind}", indent="  ", continuation="    ")
+            if pane.thread:
+                line(pane.thread.id, indent="    ")
+            line(pane.cwd, indent="    ", style="2")
+
+
+def show_plan(args, tabs, panes, conversations, unresolved):
+    mode = "APPLY" if args.apply else "DRY RUN"
+    shells = len(panes) - conversations - unresolved
+    line(f"Herdr → Rex   {mode}", style="1")
+    if tabs and len({workspace_key(tab.key) for tab in tabs}) == 1:
+        line(f"Workspace  {tabs[0].workspace_label}  ({workspace_key(tabs[0].key)})")
+    layout = f"{count(len(tabs), 'Rex tab')} · {count(len(panes), 'pane')}"
+    actions = f"{conversations} Codex · {count(shells, 'shell')} · {unresolved} unresolved"
+    summary = f"{layout} · {actions}"
+    if sys.stdout.isatty() and len(summary) > shutil.get_terminal_size().columns:
+        line(layout)
+        line(actions)
+    else:
+        line(summary)
+    if unresolved:
+        show_issues(tabs)
+        print()
+        if args.from_plan:
+            line("To fix missing IDs, capture a new plan from Herdr with --thread.")
+        else:
+            line("Show /status in each pane and rerun.")
+            line("Or pass --thread SESSION/PANE=UUID")
+        if args.apply and args.allow_unresolved:
+            line("Unresolved panes will open as shells.", style="33")
+    active = [p.key for p in panes if p.working]
+    launch_ids = sum(p.evidence.startswith("launch ID") for p in panes if p.thread)
+    if active or launch_ids:
+        print()
+    if active:
+        label = "Active at capture" if args.from_plan else "Active turns"
+        line(f"{label} ({len(active)})  {', '.join(active)}", style="33", continuation="  ")
+    if launch_ids:
+        line(f"Launch IDs ({launch_ids})  Check these if you switched threads in place.",
+             continuation="  ")
+    if args.verbose:
+        show_details(tabs)
+    elif not args.apply:
+        print()
+        line("Use -v for all panes, paths and IDs.", style="2")
+
+
+def layout_tree(layout):
+    """Herdr lists leaves in tree order and names split branches root/0/1/00/..."""
+    splits = {split["id"].split("_", 2)[2]: split for split in layout["splits"]}
+    panes = iter(pane["pane_id"] for pane in layout["panes"])
+
+    def build(branch):
+        split = splits.pop(branch or "root", None)
+        if split is None:
+            return {"Pane": next(panes)}
+        return {"Split": {"direction": {"right": "right", "down": "below"}[split["direction"]],
+                          "ratio": split["ratio"],
+                          "first": build(branch + "0"), "second": build(branch + "1")}}
+
+    try:
+        tree = build("")
+    except StopIteration:
+        raise ValueError(f"{layout['tab_id']}: incomplete Herdr layout") from None
+    if splits or next(panes, None) is not None:
+        raise ValueError(f"{layout['tab_id']}: inconsistent Herdr layout")
+    return tree
+
+
+def tab_label(workspace, tab):
+    if workspace["tab_count"] > 1:
+        return f"{workspace['label']} / {tab['label']}"
+    return workspace["label"]
+
+
+def rex_label(label, key, counts):
+    if counts[label] > 1 or label.startswith("-"):
+        return f"[{key}] {label}"
+    return label
+
+
+def live_tabs(args, sources, overrides):
+    snapshots = {s["name"]: herdr(s["name"], "api", "snapshot")["snapshot"] for s in sources}
+    choices = {f"{session}/{w['workspace_id']}": (w["label"], w["tab_count"], w["pane_count"])
+               for session, snapshot in snapshots.items() for w in snapshot["workspaces"]}
+    selected = select_workspace(args, choices)
+    if args.pick:
+        # The user may leave fzf open while panes move or conversations change.
+        session = selected.rsplit("/", 1)[0]
+        snapshots[session] = herdr(session, "api", "snapshot")["snapshot"]
+
+    # Keep tab names consistent across separate runs for identically named workspaces.
+    labels = Counter()
+    for snapshot in snapshots.values():
+        workspaces = {w["workspace_id"]: w for w in snapshot["workspaces"]}
+        labels.update(tab_label(workspaces[t["workspace_id"]], t) for t in snapshot["tabs"])
+    tabs = [tab for source in sources
+            for tab in read_source(source, snapshots[source["name"]], overrides, selected, labels)]
+    if selected and not tabs:
+        raise ValueError(f"{selected} has no tabs or has closed")
+    return tabs
+
+
+def read_source(source, snapshot, overrides, selected, labels):
+    session = source["name"]
+    workspaces = {w["workspace_id"]: w for w in snapshot["workspaces"]
+                  if selected is None or f"{session}/{w['workspace_id']}" == selected}
+    if not workspaces:
+        return []
+    saved = json.loads((Path(source["session_dir"]) / "session.json").read_text())
+    references = {
+        workspace["id"] + ":p" + public_id(workspace["public_pane_numbers"][internal]): reference
+        for workspace in saved["workspaces"] if workspace["id"] in workspaces for tab in workspace["tabs"]
+        for internal, pane in tab["panes"].items() if (reference := pane.get("agent_session"))
+    }
+    layouts = {layout["tab_id"]: layout for layout in snapshot["layouts"]}
+    live = {pane["pane_id"]: pane for pane in snapshot["panes"] if pane["workspace_id"] in workspaces}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        infos = pool.map(lambda p: herdr(session, "pane", "process-info", "--pane", p)["process_info"], live)
+        processes = {pane: [p for p in info["foreground_processes"] if p["name"] == "codex"]
+                     for pane, info in zip(live, infos)}
+    files = open_files({p["pid"] for group in processes.values() for p in group})
+    planned = []
+    included = set()
+    for tab in snapshot["tabs"]:
+        if tab["workspace_id"] not in workspaces:
+            continue
+        workspace = workspaces[tab["workspace_id"]]
+        key = f"{session}/{tab['tab_id']}"
+        label = rex_label(tab_label(workspace, tab), key, labels)
+        layout = layout_tree(layouts[tab["tab_id"]])
+        panes = {}
+        for pane_id in leaves(layout):
+            current = live[pane_id]
+            if current["tab_id"] != tab["tab_id"]:
+                raise ValueError(f"Herdr layout changed while reading {session}; rerun")
+            included.add(pane_id)
+            cwd = current.get("foreground_cwd") or current.get("cwd")
+            if not cwd or not Path(cwd).is_dir():
+                raise ValueError(f"{session}/{pane_id}: working directory unavailable: {cwd}")
+            pane = Pane(f"{session}/{pane_id}", cwd, working=current.get("agent_status") == "working")
+            panes[pane_id] = pane
+            group = processes[pane_id]
+            reference = current.get("agent_session") or references.get(pane_id)
+            override = overrides.pop(pane.key, None)
+            if group or current.get("agent") == "codex" or (reference or {}).get("agent") == "codex" or override:
+                try:
+                    if len(group) > 1 and not override:
+                        raise ValueError("multiple foreground Codex processes; supply --thread")
+                    process = group[0] if group else None
+                    pane.thread, pane.evidence = resolve_thread(
+                        session, pane_id, process, files[process["pid"]] if process else set(), reference, override)
+                except ERRORS as error:
+                    pane.issue = str(error)
+        planned.append(Tab(key, label, layout, panes, workspace["label"]))
+    if included != live.keys():
+        raise ValueError(f"Herdr layout changed while reading {session}; rerun")
+    return planned
+
+
+def leaves(layout):
+    if "Pane" in layout:
+        yield layout["Pane"]
+    else:
+        split = layout["Split"]
+        yield from leaves(split["first"])
+        yield from leaves(split["second"])
+
+
+def place_splits(layout, anchor, create):
+    if "Pane" in layout:
+        return
+    split = layout["Split"]
+    ratio = max(1, min(99, round(100 * (1 - split["ratio"]))))
+    other = create(next(leaves(split["second"])), anchor, split["direction"], ratio)
+    place_splits(split["first"], anchor, create)
+    place_splits(split["second"], other, create)
+
+
+def open_tab(tab, session, codex, launched):
+    def create(internal, anchor=None, direction=None, ratio=None):
+        pane = tab.panes[internal]
+        if anchor:
+            args = ["split", "-b", anchor, "--split", direction, "--ratio", str(ratio)]
+        else:
+            args = ["window", "new", tab.label]
+        args += ["-s", session, "-c", pane.cwd, "--focus=false", "--json"]
+        if pane.thread:
+            args += ["--keep-open", "--shell=none", "--", "/usr/bin/env",
+                     f"CODEX_HOME={pane.thread.home}", codex, "resume", pane.thread.id]
+        result = json.loads(run("rex", "--autostart=false", *args))
+        block = result["block_ids"][0]
+        if anchor is None:
+            line(f"CREATED   {tab.label}  {result['window_id']}", continuation="  ")
+        if pane.thread:
+            launched[block] = pane
+        return block
+
+    anchor = create(next(leaves(tab.layout)))
+    place_splits(tab.layout, anchor, create)
+
+
+def verify_launches(session, launched):
+    """Check the pane's foreground executable and look for positive rollout evidence."""
+    def process(block):
+        return json.loads(run("rex", "--autostart=false", "block", "call",
+                              "-s", session, "-b", block, "process"))
+
+    failures = 0
+    pending = launched.copy()
+    deadline = time.monotonic() + 20
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        while pending:
+            checks = {block: pool.submit(process, block) for block in pending}
+            foreground = {}
+            for block, check in checks.items():
+                try:
+                    info = check.result()
+                except ERRORS as error:
+                    failures += 1
+                    line(f"CHECK     {pending.pop(block).key}  {block}  {error}", style="33", continuation="  ")
+                    continue
+                if info.get("last_exit") is not None:
+                    failures += 1
+                    line(f"CHECK     {pending.pop(block).key}  Codex exited in {block}", style="33", continuation="  ")
+                elif (proc := info.get("foreground")) and proc.get("name") == "codex":
+                    foreground[block] = proc["pid"]
+            files = open_files(set(foreground.values()))
+            for block, pid in foreground.items():
+                pane = pending[block]
+                if any(pane.thread.id in path.name and rollout_thread(path) == pane.thread
+                       for path in files[pid]):
+                    line(f"RESTORED  {pane.key}  {pane.thread.id}", style="32", continuation="  ")
+                    del pending[block]
+            if not pending or time.monotonic() >= deadline:
+                break
+            time.sleep(1)
+    for block, pane in pending.items():
+        result = "STARTED (thread unconfirmed)" if block in foreground else "CHECK (Codex not detected)"
+        line(f"{result}  {pane.key}  {pane.thread.id}  {block}", style="33", continuation="  ")
+    return failures + len(pending)
+
+
+def load_plan(args):
+    data = json.loads(args.from_plan.read_text())
+    if data["version"] != 1:
+        raise ValueError("unsupported migration plan version")
+    groups = defaultdict(list)
+    for tab in data["tabs"]:
+        groups[workspace_key(tab["key"])].append(tab)
+    choices = {}
+    for key, group in groups.items():
+        first = group[0]
+        name = first.get("workspace_label")
+        if name is None:
+            # Plans saved before workspace selection only have the combined tab label.
+            name = first["label"].removeprefix(f"[{first['key']}] ")
+            if len(group) > 1:
+                name = name.rsplit(" / ", 1)[0]
+        choices[key] = (name, len(group), sum(len(t["panes"]) for t in group))
+    selected = select_workspace(args, choices)
+    labels = Counter(tab["label"] for tab in data["tabs"])
+    tabs = []
+    for tab in data["tabs"]:
+        workspace = workspace_key(tab["key"])
+        if selected is not None and workspace != selected:
+            continue
+        panes = {}
+        for key, pane in tab["panes"].items():
+            if thread := pane["thread"]:
+                pane["thread"] = find_thread(thread["id"], [Path(thread["home"])])
+            if not Path(pane["cwd"]).is_dir():
+                raise ValueError(f"{pane['key']}: working directory unavailable: {pane['cwd']}")
+            panes[key] = Pane(**pane)
+        layout_panes = list(leaves(tab["layout"]))
+        if len(layout_panes) != len(panes) or set(layout_panes) != panes.keys():
+            raise ValueError(f"{tab['key']}: saved layout and panes disagree")
+        label = rex_label(tab["label"], tab["key"], labels)
+        tabs.append(Tab(tab["key"], label, tab["layout"], panes, choices[workspace][0]))
+    return tabs
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="show every tab, pane, working directory and full conversation ID")
+    parser.add_argument("--apply", action="store_true", help="create tabs; the default is a read-only preview")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--pick", action="store_true", help="choose one Herdr workspace with fzf")
+    scope.add_argument("--workspace", metavar="SESSION/ID_OR_NAME",
+                       help="select one workspace by session/ID or exact unique name")
+    parser.add_argument("--herdr-session", action="append", metavar="NAME",
+                        help="select running Herdr session(s); default: all running local sessions")
+    parser.add_argument("--rex-session", default=os.environ.get("REX_SESSION"),
+                        help="destination session; defaults to the current Rex session")
+    parser.add_argument("--codex-bin", default="codex", help="executable for restored conversations")
+    parser.add_argument("--thread", action="append", default=[], metavar="SESSION/PANE=UUID_OR_ROLLOUT",
+                        help="override a Codex conversation using a UUID or absolute rollout path")
+    parser.add_argument("--allow-unresolved", action="store_true",
+                        help="open shells for unresolved Codex panes while restoring the rest")
+    plan = parser.add_mutually_exclusive_group()
+    plan.add_argument("--save-plan", type=Path, metavar="FILE", help="save the preview for a later cutover")
+    plan.add_argument("--from-plan", type=Path, metavar="FILE", help="read a saved plan without contacting Herdr")
+    args = parser.parse_args()
+    if args.from_plan:
+        if args.herdr_session or args.thread:
+            parser.error("--from-plan uses the saved source panes and thread IDs")
+        tabs = load_plan(args)
+    else:
+        overrides = {}
+        for value in args.thread:
+            key, _, thread = value.partition("=")
+            if not key or not thread or key in overrides:
+                parser.error("use --thread SESSION/PANE=UUID_OR_ROLLOUT once per pane")
+            overrides[key] = thread
+        sessions = json.loads(run("herdr", "session", "list", "--json"))["sessions"]
+        sources = [s for s in sessions if s["running"] and
+                   (not args.herdr_session or s["name"] in args.herdr_session)]
+        missing = set(args.herdr_session or []) - {s["name"] for s in sources}
+        if missing or not sources:
+            raise ValueError("no running Herdr session found"
+                             + (": " + ", ".join(sorted(missing)) if missing else ""))
+        tabs = live_tabs(args, sources, overrides)
+        if overrides:
+            raise ValueError("unknown or unselected Herdr panes: " + ", ".join(overrides))
+    panes = [pane for tab in tabs for pane in tab.panes.values()]
+    threads = Counter(pane.thread for pane in panes if pane.thread)
+    for pane in panes:
+        if pane.thread and threads[pane.thread] > 1:
+            pane.issue = f"same thread appears in multiple Herdr panes: {pane.thread.id}"
+            pane.thread = None
+    unresolved = sum(bool(pane.issue) for pane in panes)
+    conversations = sum(bool(pane.thread) for pane in panes)
+    show_plan(args, tabs, panes, conversations, unresolved)
+    if args.save_plan:
+        fd = os.open(args.save_plan, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as plan_file:
+            json.dump({"version": 1, "tabs": [asdict(tab) for tab in tabs]}, plan_file, default=str, indent=2)
+            plan_file.write("\n")
+        line(f"Saved plan  {args.save_plan}", continuation="  ")
+    if not args.apply or (unresolved and not args.allow_unresolved):
+        if args.apply:
+            print("Resolve the panes above or use --allow-unresolved to migrate the rest.", file=sys.stderr)
+        return int(bool(unresolved))
+
+    codex = shutil.which(args.codex_bin)
+    if conversations and not codex:
+        raise ValueError(f"Codex executable not found: {args.codex_bin}")
+    if codex:
+        codex = os.path.abspath(codex)
+    if not args.rex_session:
+        raise ValueError("run from Rex or pass --rex-session")
+    if not rex("whoami")["endpoint"].startswith("unix://"):
+        raise ValueError("the Rex destination must be on this machine")
+    session = rex("session", "inspect", args.rex_session)["session_id"]
+    cache = Path.home() / ".cache" / "herdr-rex"
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (cache / f"{UUID(session.removeprefix('session:'))}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        existing = {tab.get("label") for tab in rex("session", "inspect", session)["windows"]}
+        if collisions := existing.intersection(tab.label for tab in tabs):
+            raise ValueError("Rex already has matching tabs; inspect them before retrying: "
+                             + ", ".join(sorted(collisions)))
+        launched = {}
+        failures = 0
+        print()
+        line("Creating Rex tabs", style="1")
+        for tab in tabs:
+            try:
+                open_tab(tab, session, codex, launched)
+            except ERRORS as error:
+                failures += 1
+                print(f"CHECK {tab.key} ({tab.label}): {error}", file=sys.stderr)
+        if launched:
+            print()
+            line("Checking Codex conversations", style="1")
+            failures += verify_launches(session, launched)
+    return int(bool(unresolved or failures))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except ERRORS as error:
+        sys.exit(f"herdr-rex: {error}")
