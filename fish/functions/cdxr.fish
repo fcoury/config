@@ -16,6 +16,21 @@ function cdxr --description "Resume the latest Codex session from the current mu
             echo "cdxr: could not capture herdr pane $HERDR_PANE_ID" >&2
             return 1
         end
+    else if set -q REX_BLOCK; and test "$TERM_PROGRAM" != tmux
+        if not type -q rex
+            echo 'cdxr: rex is unavailable' >&2
+            return 1
+        end
+        if test -z "$REX_BLOCK"
+            echo 'cdxr: could not find the current rex pane' >&2
+            return 1
+        end
+
+        set captured (rex capture --block "$REX_BLOCK" --unwrap --trim 2>/dev/null | tail -n 10000)
+        if string match -qv 0 $pipestatus
+            echo "cdxr: could not capture rex pane $REX_BLOCK" >&2
+            return 1
+        end
     else
         if not command -sq tmux
             if set -q TMUX; or set -q TMUX_PANE

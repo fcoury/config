@@ -14,6 +14,14 @@ function herdr
     echo 'codex resume 01a11682-8490-7062-af9f-856b2bf9e2c9'
 end
 
+function rex
+    set -ga lookups "rex:"(string join : -- $argv)
+    echo 'codex resume 123e4567-e89b-12d3-a456-426614174000'
+    if test "$scenario" = rex_capture_failed
+        return 1
+    end
+end
+
 function tmux
     switch $argv[1]
         case display-message
@@ -68,6 +76,32 @@ if test $status -eq 0; or set -q lookups[1]; or set -q calls[1]
 end
 
 set -e HERDR_ENV HERDR_PANE_ID
+set -gx TERM_PROGRAM rex
+set -gx REX_BLOCK ''
+cdxr 2>/dev/null
+if test $status -eq 0; or set -q lookups[1]; or set -q calls[1]
+    echo 'empty rex pane ID triggered a lookup or launched Codex' >&2
+    exit 1
+end
+
+set -gx REX_BLOCK block:test
+set -g scenario rex_working
+cdxr --search
+if test $status -ne 0; or test "$lookups" != 'rex:capture:--block:block:test:--unwrap:--trim'; or test "$calls" != 'resume 123e4567-e89b-12d3-a456-426614174000 --search'
+    echo 'rex did not resume from the current pane' >&2
+    exit 1
+end
+
+set -g calls
+set -g scenario rex_capture_failed
+cdxr 2>/dev/null
+if test $status -eq 0; or set -q calls[1]
+    echo 'failed rex capture launched Codex' >&2
+    exit 1
+end
+
+# A tmux pane inside Rex inherits REX_BLOCK.
+set -gx TERM_PROGRAM tmux
 set -g scenario working
 set -g lookups
 cdxr --search
