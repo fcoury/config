@@ -2,7 +2,13 @@ if status is-interactive
   set -U fish_greeting
 end
 
-set -gx EDITOR /opt/homebrew/bin/nvim
+if command -q red
+  set -gx EDITOR (command -s red)
+  set -gx VISUAL $EDITOR
+else
+  set -gx EDITOR /opt/homebrew/bin/nvim
+end
+
 set -gx LDFLAGS "-L/opt/homebrew/opt/llvm/lib"
 set -gx CPPFLAGS "-I/opt/homebrew/opt/llvm/include"
 set -gx TERM "xterm-256color"
