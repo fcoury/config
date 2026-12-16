@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+"""Save local Rex layouts and resume their Codex threads without replaying shell history."""
+
+import argparse
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "rex-sessions"
+SHELL = "com.superlogical.terminal.shell"
+UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+REX = ["env", "-u", "REX_BLOCK", "-u", "REX_SESSION", "rex", "--autostart=false"]
+
+
+def run(*args, data=None):
+    p = subprocess.run(args, input=data, capture_output=True, text=True, timeout=30)
+    if p.returncode:
+        raise ValueError(p.stderr.strip() or f"{args[0]} exited with {p.returncode}")
+    return p.stdout
+
+
+def rex(*args, data=None):
+    return json.loads(run(*REX, *args, data=data))
+
+
+def api(method, **args):
+    return rex("api", "call", "session." + method, "-", data=json.dumps(args))
+
+
+def block(bid, method, **args):
+    return rex("block", "call", "-b", bid, method, json.dumps(args))
+
+
+def screen(bid):
+    return run(*REX, "capture", "-b", bid, "--trim", "--unwrap").rstrip()
+
+
+def views():
+    return {s["session_id"]: api("view", session_id=s["session_id"])
+            for s in rex("ls", "--json")["sessions"]}
+
+
+def layout(node, leaf):
+    if "block_id" in node:
+        return leaf(node["block_id"])
+    s = node["split"]
+    return {"split": {"direction": s["direction"], "ratio": s["ratio"],
+                      "before": layout(s["before"], leaf), "after": layout(s["after"], leaf)}}
+
+
+def without_pane(tree, bid):
+    """Collapse the split around a closed save shell in a layout of block IDs."""
+    if isinstance(tree, str):
+        return None if tree == bid else tree
+    split = tree["split"]
+    before = without_pane(split["before"], bid)
+    after = without_pane(split["after"], bid)
+    if before is None or after is None:
+        return before or after
+    return {"split": dict(split, before=before, after=after)}
+
+
+def footer_id(text):
+    # Codex wraps the footer over several rows, sometimes beside a sidebar.
+    rows = [line.partition("│")[0].strip() for line in text.splitlines()[-9:]]
+    if not rows or "for shortcuts" not in rows[-1]:
+        return None
+    footer = []
+    for row in reversed(rows[:-1]):
+        if not row or row.startswith(("›", "»")):
+            break
+        footer.insert(0, row)
+    ids = re.findall(rf"(?:^|·)({UUID})(?=·|$)", re.sub(r"\s+", "", "".join(footer)))
+    return ids[0] if len(ids) == 1 else None
+
+
+def history(home, tid):
+    if not re.fullmatch(UUID, tid):
+        raise ValueError("invalid Codex ID")
+    db = (Path(home) / "state_5.sqlite").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(db, uri=True)) as conn:
+        row = conn.execute("SELECT cwd, name, rollout_path FROM threads "
+                           "WHERE id=? AND archived=0 AND source IN ('cli','vscode')",
+                           (tid,)).fetchone()
+    if row and any(Path(row[2] + ext).is_file() for ext in ("", ".zst")):
+        return row
+    return None
+
+
+def codex_groups():
+    # A foreground group may be led by just, cargo, node or a shell wrapper.
+    groups = defaultdict(list)
+    for line in run("ps", "-axo", "pid=,pgid=,comm=").splitlines():
+        pid, pgid, exe = line.split(None, 2)
+        if Path(exe).name == "codex":
+            groups[int(pgid)].append(int(pid))
+    return groups
+
+
+def last_reply(path):
+    # Only inspect the tail. Never retain conversation text in the snapshot.
+    with open(path, "rb") as f:
+        start = max(0, os.fstat(f.fileno()).st_size - 2 * 1024 * 1024)
+        f.seek(start)
+        if start:
+            f.readline()
+        for line in reversed(f.readlines()):
+            if b'"task_complete"' in line:
+                event = json.loads(line)
+                if event["type"] == "event_msg" and event["payload"].get("type") == "task_complete":
+                    return event["payload"].get("last_agent_message") or ""
+    return ""
+
+
+def match_reply(home, title, text):
+    # Daemon clients may have no history file open. A launch UUID alone can
+    # be stale after /resume. Require a unique title + visible reply match.
+    def normalize(value):
+        return "".join(c for c in value.casefold() if c.isalnum())
+
+    name = re.sub(r"^[\u2800-\u28ff] ", "", title.partition(" | ")[0])
+    if not name:
+        return None
+    db = (Path(home) / "state_5.sqlite").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(db, uri=True)) as conn:
+        rows = conn.execute("SELECT id, rollout_path FROM threads WHERE name=? "
+                            "AND archived=0 AND source IN ('cli','vscode')", (name,)).fetchall()
+    visible = normalize(text[-6000:])
+    matches = []
+    for tid, path in rows:
+        if not Path(path).is_file() or path.endswith(".zst"):
+            return None
+        reply = normalize(last_reply(path))
+        if any(visible[i:i+128] in reply for i in range(0, len(visible) - 127, 8)):
+            matches.append(tid)
+    return matches[0] if len(matches) == 1 else None
+
+
+def identify(bid, pid, override):
+    files = [Path(line[1:]) for line in run("lsof", "-b", "-w", "-nP", "-p", str(pid),
+                                             "-Fn").splitlines() if line.startswith("n/")]
+    homes = {str(p.parent) for p in files if p.name in ("logs_2.sqlite", "state_5.sqlite")}
+    if not homes:
+        homes = {str(p.parents[4]) for p in files if p.match("sessions/*/*/*/rollout-*.jsonl")}
+    if len(homes) != 1:
+        raise ValueError("can't identify a single local Codex home")
+    home = homes.pop()
+    tid, source = override, "explicit ID"
+    if not tid:
+        text = screen(bid)
+        tid, source = footer_id(text), "live footer"
+    if not tid:
+        ids = set()
+        for p in files:
+            m = re.fullmatch(rf"rollout-.*?-({UUID})(?:_{UUID})?\.jsonl", p.name)
+            if m and history(home, m[1]):
+                ids.add(m[1])
+        if len(ids) == 1:
+            tid, source = ids.pop(), "open history"
+        else:
+            title = block(bid, "title").get("title") or ""
+            tid, source = match_reply(home, title, text), "title + visible reply"
+    if not tid:
+        raise ValueError("can't identify the active thread. Check /status and save with "
+                         f"--thread {bid}=UUID")
+    row = history(home, tid)
+    if not row:
+        raise ValueError(f"no local resumable history for {tid} in {home}")
+    return {"id": tid, "home": home, "cwd": row[0], "source": source}
+
+
+def inspect(bid, groups, override=None):
+    info = block(bid, "process")
+    proc = info.get("foreground") or {}
+    cwd = proc.get("cwd")
+    if not cwd:
+        raise ValueError(f"{bid} has no live working directory")
+    pane = {"cwd": cwd, "program": proc["name"]}
+    pids = groups.get(os.getpgid(proc["pid"]), [])
+    if proc["name"] == "codex":
+        pids = [proc["pid"]]
+    if len(pids) > 1:
+        raise ValueError(f"{bid} has multiple Codex processes")
+    if pids:
+        pane["codex"] = identify(bid, pids[0], override)
+    elif override:
+        raise ValueError(f"no Codex process in {bid}")
+    elif proc["pid"] == os.getpid():
+        # When run from a Rex shell, the foreground Python process is us.
+        for parent in info.get("ancestors", []):
+            if parent["name"] in ("fish", "bash", "zsh"):
+                pane.update(program=parent["name"], save_shell=True)
+                break
+    elif any(r.get("app") == "codex" for r in block(bid, "program_status")["records"]):
+        raise ValueError(f"Codex reported status but its process wasn't found in {bid}")
+    return pane
+
+
+def collect(live, overrides, host):
+    sessions, panes = [], {}
+    groups = codex_groups()
+    with ThreadPoolExecutor(6) as pool:
+        for sid, s in live.items():
+            windows = []
+            for w in s["windows"]:
+                if len(w["layers"]) != 1 or w["layers"][0]["kind"] != "tiled":
+                    raise ValueError(f"unsupported layers in {w['label']}")
+                layer = w["layers"][0]
+                tree = layout(layer["layout"], lambda b: {"block_id": b})
+                windows.append(dict(id=w["window_id"], label=w["label"], layout=tree,
+                                    focus=w["focused_block_id"], zoom=w.get("zoomed_block_id")))
+                for b in layer["blocks"]:
+                    bid = b["block_id"]
+                    if b["flavor"] != SHELL or b["host_id"] != host:
+                        raise ValueError(f"unsupported or remote pane {bid}")
+                    panes[bid] = b["label"], pool.submit(inspect, bid, groups, overrides.get(bid))
+            sessions.append(dict(id=sid, label=s["label"], active=s.get("active_window_id"),
+                                 windows=windows))
+        if overrides.keys() - panes.keys():
+            raise ValueError("--thread requires a full live block ID")
+        errors = []
+        for bid, (label, task) in panes.items():
+            try:
+                panes[bid] = dict(label=label, **task.result())
+            except (ValueError, OSError, sqlite3.Error) as e:
+                errors.append(f"{bid}  {e}")
+        if errors:
+            raise ValueError("\n".join(errors))
+    after = views()
+    if not sessions or any(s["windows"] != live.get(sid, {}).get("windows")
+                           for sid, s in after.items()) or after.keys() != live.keys():
+        raise ValueError("empty or changing Rex layout. Try saving again")
+    return dict(version=1, sessions=sessions, panes=panes)
+
+
+def write(path, obj, replace=False):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        name = Path(tmp.name)
+        try:
+            tmp.write((json.dumps(obj, indent=2) + "\n").encode())
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            if replace:
+                os.replace(name, path)
+            else:
+                os.link(name, path)  # Publish atomically without overwriting an older save.
+        finally:
+            name.unlink(missing_ok=True)
+
+
+def read(path):
+    with path.open() as f:
+        st = os.fstat(f.fileno())
+        if st.st_uid != os.getuid() or st.st_mode & 0o022:
+            raise ValueError(f"unsafe ownership or permissions on {path}")
+        return json.load(f)
+
+
+def describe(snap):
+    if snap["version"] != 1:
+        raise ValueError("unsupported snapshot version")
+    threads = [p["codex"] for p in snap["panes"].values() if "codex" in p]
+    tabs = sum(len(s["windows"]) for s in snap["sessions"])
+    print(f"{len(snap['sessions'])} sessions, {tabs} tabs, {len(snap['panes'])} panes, "
+          f"{len(threads)} Codex conversations")
+    counts = Counter(t["source"] for t in threads)
+    if counts:
+        print(", ".join(f"{count} by {k}" for k, count in counts.items()))
+    if counts["title + visible reply"]:
+        print("Title + reply matches are inferred. Use save --thread BLOCK=UUID to override.")
+    for bid, p in snap["panes"].items():
+        if "codex" not in p and p["program"] not in ("fish", "bash", "zsh"):
+            print(f"{bid}  {p['program']} will reopen as a shell")
+
+
+def leaves(w):
+    ids = []
+    layout(w["layout"], ids.append)
+    return ids
+
+
+def new_window(w, panes):
+    def shell(bid):
+        p = panes[bid]
+        return {"block": {"flavor": SHELL, "label": p["label"], "options": {"cwd": p["cwd"]}}}
+    return {"window_label": w["label"], "layout": layout(w["layout"], shell)}
+
+
+def rebuild(s, panes, live, mapping, receipt, apply):
+    """Only recreate missing sessions/tabs. Never infer identity from a label."""
+    def target(key):
+        return mapping.get(key, key)
+
+    sid = target(s["id"])
+    current = live.get(sid)
+    existing = {w["window_id"]: w for w in current["windows"]} if current else {}
+    missing = [w for w in s["windows"] if target(w["id"]) not in existing]
+    if not current and any(v["label"] == s["label"] for v in live.values()):
+        raise ValueError(f"unrelated session named {s['label']!r}")
+    present = {b["block_id"] for v in live.values() for w in v["windows"]
+               for layer in w["layers"] for b in layer["blocks"]}
+    for w in s["windows"]:
+        if w in missing:
+            if (any(target(b) in present for b in leaves(w))
+                    or any(t["label"] == w["label"] for t in existing.values())):
+                raise ValueError(f"moved or conflicting tab {w['label']!r}")
+        else:
+            layers = existing[target(w["id"])]["layers"]
+            expected = layout(w["layout"], target)
+            for b in leaves(w):
+                if panes[b].get("save_shell") and "codex" not in panes[b] and target(b) not in present:
+                    expected = without_pane(expected, target(b))
+                    print(f"{w['label']!r}  leaving the closed save shell out of this tab")
+            if (len(layers) != 1 or
+                    layout(layers[0]["layout"], str) != expected):
+                raise ValueError(f"changed split layout in {w['label']!r}. Left untouched")
+    print(f"{s['label']!r}  {len(existing)} tabs present, {len(missing)} to create")
+    if not apply or (current and not missing):
+        return
+
+    def remember(w, result):
+        mapping[w["id"]] = result["window_id"]
+        mapping.update(zip(leaves(w), result["block_ids"]))
+
+    if not current:
+        result = api("create", label=s["label"],
+                     initial_windows=[new_window(w, panes) for w in missing])
+        sid = mapping[s["id"]] = result["session_id"]
+        for w, tab in zip(missing, result["initial_windows"] or []):
+            remember(w, tab)
+        write(receipt, mapping, replace=True)
+    else:
+        for w in missing:
+            remember(w, api("new_window", session_id=sid, focus=False, **new_window(w, panes)))
+            write(receipt, mapping, replace=True)
+        following = None
+        for w in reversed(s["windows"]):
+            wid = target(w["id"])
+            if w in missing and following:
+                api("move_window", session_id=sid, window_id=wid, before_window_id=following)
+            following = wid
+    for w in missing:
+        api("focus_block", session_id=sid, block_id=target(w["focus"]))
+        if w["zoom"]:
+            api("zoom_block", session_id=sid, block_id=target(w["zoom"]), zoom=True)
+    if s["active"]:
+        api("focus_window", session_id=sid, window_id=target(s["active"]))
+
+
+def fish_quote(word):
+    if not word.isprintable():
+        raise ValueError("unsafe control character in command")
+    return "'" + word.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def command(t):
+    # Use a trusted executable from the caller's PATH, never a saved program or flags.
+    exe = shutil.which("codex")
+    if not exe:
+        raise ValueError("codex is missing from PATH")
+    if not history(t["home"], t["id"]):
+        raise ValueError(f"missing or archived history for {t['id']}")
+    if not Path(t["cwd"]).is_absolute() or not Path(t["cwd"]).is_dir():
+        raise ValueError(f"missing Codex project {t['cwd']}")
+    return " ".join(map(fish_quote, ["/usr/bin/env", "CODEX_HOME=" + t["home"],
+                                     os.path.abspath(exe), "--no-daemon", "resume", t["id"], "-C", t["cwd"]]))
+
+
+def ready(bid, proc):
+    # This user's empty fish prompt. Refuse unfamiliar prompts and unfinished input.
+    modes = block(bid, "modes")
+    return (proc.get("name") == "fish" and modes["screen"] == "primary"
+            and any(m["number"] == 2004 and m["set"] for m in modes["modes"])
+            and screen(bid).split("\n")[-1].strip() == "> $"
+            and block(bid, "process").get("foreground") == proc)
+
+
+def same(a, b):
+    return a and (a["id"], a["home"]) == (b["id"], b["home"])
+
+
+def recover(bid, t, groups, apply, cmd, created=False):
+    proc = block(bid, "process").get("foreground") or {}
+    if created:
+        deadline = time.monotonic() + 5
+        while not ready(bid, proc) and time.monotonic() < deadline:
+            time.sleep(0.2)
+            proc = block(bid, "process").get("foreground") or {}
+    if proc.get("name") != "fish":
+        if same(inspect(bid, groups).get("codex"), t):
+            return "already running"
+        raise ValueError("occupied or different thread")
+    if groups.get(os.getpgid(proc["pid"])) or not ready(bid, proc):
+        raise ValueError(f"expected an empty fish prompt (> $). To resume manually, run {cmd}")
+    if not apply:
+        return "would resume"
+    block(bid, "write", data="\x1b[200~" + cmd + "\x1b[201~\r")
+    return "started"
+
+
+def restore(snap, live, path, apply):
+    receipt = path.with_name(path.name + ".restored")
+    mapping = read(receipt) if receipt.exists() else {}
+    panes = snap["panes"]
+    cmds, pending, counts = {}, {}, Counter()
+    for bid, p in panes.items():
+        if not Path(p["cwd"]).is_absolute() or not Path(p["cwd"]).is_dir():
+            raise ValueError(f"missing directory {p['cwd']}")
+        if "codex" in p:
+            cmds[bid] = command(p["codex"])
+    present = {b["block_id"] for s in live.values() for w in s["windows"]
+               for layer in w["layers"] for b in layer["blocks"]}
+    for s in snap["sessions"]:
+        rebuild(s, panes, live, mapping, receipt, apply)
+    groups = codex_groups()
+    for old, cmd in cmds.items():
+        bid = mapping.get(old, old)
+        t = panes[old]["codex"]
+        if not apply and bid not in present:
+            counts["would resume"] += 1
+            continue
+        try:
+            state = recover(bid, t, groups, apply, cmd, created=bid not in present)
+            if state == "started":
+                pending[bid] = t
+            else:
+                counts[state] += 1
+        except (ValueError, OSError, sqlite3.Error) as e:
+            print(f"CHECK {bid}  {t['id']}  {e}")
+            counts["need attention"] += 1
+    deadline = time.monotonic() + 30
+    while pending and time.monotonic() < deadline:
+        time.sleep(1)
+        groups = codex_groups()
+        for bid, t in list(pending.items()):
+            try:
+                if same(inspect(bid, groups).get("codex"), t):
+                    del pending[bid]
+                    counts["resumed"] += 1
+            except (ValueError, OSError, sqlite3.Error):
+                pass  # Codex may still be starting.
+    for bid, t in pending.items():
+        print(f"CHECK {bid}  couldn't confirm {t['id']}. Check for startup prompts")
+        counts["need attention"] += 1
+    print(", ".join(f"{v} {k}" for k, v in counts.items()))
+    if not apply:
+        print("Preview only. Add --apply to restore.")
+    return bool(counts["need attention"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "Before reboot, run rex-sessions save. After reboot, open Rex, let it settle "
+        "and run rex-sessions restore from a spare shell. Add --apply to recover. "
+        f"Backups are grouped by Rex host under {ROOT}. Keep your Codex home and "
+        "projects intact. Missing chats resume with the codex on PATH and --no-daemon."))
+    parser.add_argument("--server", help="explicit local Rex unix:// socket")
+    sub = parser.add_subparsers(dest="action", required=True)
+    save = sub.add_parser("save", help="write a new timestamped private snapshot")
+    save.add_argument("--thread", metavar="BLOCK=UUID", action="append", default=[],
+                      help="override an ambiguous thread using its full pane ID and /status UUID")
+    recover_cmd = sub.add_parser("restore", help="preview recovery from the latest snapshot")
+    recover_cmd.add_argument("--apply", action="store_true", help="create missing tabs and resume")
+    for p in (save, recover_cmd):
+        p.add_argument("--file", type=Path, help="use a specific snapshot file")
+    args = parser.parse_args()
+    os.umask(0o077)
+    server = args.server or os.environ.get("REX_SERVER")
+    if server:
+        if not server.startswith("unix://"):
+            raise ValueError("only local Rex servers are supported")
+        REX.extend(["-S", server])
+    host = rex("server", "status", "--json")["host_id"]
+    folder = ROOT / host
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (folder / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        live = views()
+        if args.action == "save":
+            overrides = dict(item.split("=", 1) for item in args.thread)
+            snap = collect(live, overrides, host)
+            describe(snap)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+            path = args.file or folder / f"{stamp}.json"
+            write(path, snap)
+            print(f"Saved {path}")
+        else:
+            path = args.file or max(folder.glob("*.json"), default=None)
+            if not path:
+                raise ValueError(f"No snapshot in {folder}. Use --file to select one")
+            print(f"Reading {path}")
+            snap = read(path)
+            describe(snap)
+            return restore(snap, live, path, args.apply)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
+        sys.exit(f"rex-sessions: {exc}")
