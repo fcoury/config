@@ -148,12 +148,19 @@ def match_reply(home, title, text):
     return matches[0] if len(matches) == 1 else None
 
 
+class ThreadLocked(ValueError):
+    pass
+
+
 def identify(bid, pid, override):
     files = [Path(line[1:]) for line in run("lsof", "-b", "-w", "-nP", "-p", str(pid),
                                              "-Fn").splitlines() if line.startswith("n/")]
     homes = {str(p.parent) for p in files if p.name in ("logs_2.sqlite", "state_5.sqlite")}
     if not homes:
         homes = {str(p.parents[4]) for p in files if p.match("sessions/*/*/*/rollout-*.jsonl")}
+    if not homes:
+        # A daemon client may hold only its launcher lock under CODEX_HOME.
+        homes = {str(p.parents[3]) for p in files if p.match("tmp/arg0-macos/codex-arg0*/.lock")}
     if len(homes) != 1:
         raise ValueError("can't identify a single local Codex home")
     home = homes.pop()
@@ -161,6 +168,10 @@ def identify(bid, pid, override):
     if not tid:
         text = screen(bid)
         tid, source = footer_id(text), "live footer"
+        # A read-only preview can still show the saved thread's title and reply.
+        bottom = " ".join(" ".join(text.splitlines()[-9:]).split())
+        if not tid and "This conversation is open in another app" in bottom and "retry" in bottom:
+            raise ThreadLocked("Codex thread locked. Press R in this pane once the other writer exits")
     if not tid:
         ids = set()
         for p in files:
@@ -375,7 +386,7 @@ def command(t):
     if not Path(t["cwd"]).is_absolute() or not Path(t["cwd"]).is_dir():
         raise ValueError(f"missing Codex project {t['cwd']}")
     return " ".join(map(fish_quote, ["/usr/bin/env", "CODEX_HOME=" + t["home"],
-                                     os.path.abspath(exe), "--no-daemon", "resume", t["id"], "-C", t["cwd"]]))
+                                     os.path.abspath(exe), "resume", t["id"], "-C", t["cwd"]]))
 
 
 def ready(bid, proc):
@@ -449,6 +460,10 @@ def restore(snap, live, path, apply):
                 if same(inspect(bid, groups).get("codex"), t):
                     del pending[bid]
                     counts["resumed"] += 1
+            except ThreadLocked as e:
+                del pending[bid]
+                print(f"CHECK {bid}  {t['id']}  {e}")
+                counts["need attention"] += 1
             except (ValueError, OSError, sqlite3.Error):
                 pass  # Codex may still be starting.
     for bid, t in pending.items():
@@ -465,7 +480,7 @@ def main():
         "Before reboot, run rex-sessions save. After reboot, open Rex, let it settle "
         "and run rex-sessions restore from a spare shell. Add --apply to recover. "
         f"Backups are grouped by Rex host under {ROOT}. Keep your Codex home and "
-        "projects intact. Missing chats resume with the codex on PATH and --no-daemon."))
+        "projects intact. Missing chats resume with the codex on PATH and its default daemon behavior."))
     parser.add_argument("--server", help="explicit local Rex unix:// socket")
     sub = parser.add_subparsers(dest="action", required=True)
     save = sub.add_parser("save", help="write a new timestamped private snapshot")

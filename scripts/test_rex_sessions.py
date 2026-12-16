@@ -3,6 +3,7 @@
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import json
+import shlex
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -18,6 +19,36 @@ B = "11111111-2222-3333-4444-666666666666"
 
 
 class Recovery(unittest.TestCase):
+    def test_resume_uses_default_daemon_behavior(self):
+        thread = {"id": A, "home": "/custom home", "cwd": "/tmp"}
+        with patch.object(tool.shutil, "which", return_value="/bin/codex"), \
+             patch.object(tool, "history", return_value=True):
+            self.assertEqual(shlex.split(tool.command(thread)), [
+                "/usr/bin/env", "CODEX_HOME=/custom home", "/bin/codex", "resume", A, "-C", "/tmp"])
+
+    def test_locked_preview_cannot_match_visible_reply(self):
+        text = "🔒 This conversation is open in\n  another app   r to retry\nr retry   f fork"
+        with patch.object(tool, "run", return_value="n/home/state_5.sqlite\n"), \
+             patch.object(tool, "screen", return_value=text), \
+             patch.object(tool, "block", return_value={"title": "Title"}), \
+             patch.object(tool, "match_reply", return_value=A), \
+             patch.object(tool, "history", return_value=("/tmp", "Title", "/log")):
+            with self.assertRaisesRegex(tool.ThreadLocked, "Press R"):
+                tool.identify("block", 123, None)
+
+    def test_restore_reports_lock_without_waiting_for_timeout(self):
+        pane = {"cwd": "/tmp", "codex": {"id": A, "home": "/home"}}
+        snap = {"panes": {"block": pane}, "sessions": []}
+        with tempfile.TemporaryDirectory() as d, patch("builtins.print") as output, \
+             patch.object(tool, "command", return_value="resume"), \
+             patch.object(tool, "codex_groups", return_value={}), \
+             patch.object(tool, "recover", return_value="started"), \
+             patch.object(tool.time, "sleep"), \
+             patch.object(tool, "inspect", side_effect=[tool.ThreadLocked("locked")]):
+            self.assertTrue(tool.restore(snap, {}, Path(d) / "snapshot", True))
+            output.assert_any_call(f"CHECK block  {A}  locked")
+            output.assert_any_call("1 need attention")
+
     def test_only_the_save_process_is_recorded_as_its_parent_shell(self):
         pid = tool.os.getpid()
         info = {"foreground": {"name": "Python", "cwd": "/tmp", "pid": pid},
@@ -49,6 +80,25 @@ class Recovery(unittest.TestCase):
                 f"  {B[24:]} · Main  │ {A}\n? for shortcuts │ esc close")
         self.assertEqual(tool.footer_id(text), B)
         self.assertIsNone(tool.footer_id(f"codex resume {A}\n› Ask Codex\n? for shortcuts"))
+
+    def test_daemon_client_uses_lock_home_and_validates_footer(self):
+        files = "n/custom/home/tmp/arg0-macos/codex-arg06vxuat/.lock\n"
+        with patch.object(tool, "run", return_value=files), \
+             patch.object(tool, "screen", return_value=f"model · {B}\n? for shortcuts"), \
+             patch.object(tool, "history", return_value=("/project", "Title", "/log")) as history:
+            self.assertEqual(tool.identify("block", 123, None), {
+                "home": "/custom/home", "id": B, "cwd": "/project", "source": "live footer"})
+            history.assert_called_once_with("/custom/home", B)
+            history.return_value = None
+            with self.assertRaisesRegex(ValueError, "no local resumable history"):
+                tool.identify("block", 123, A)
+
+    def test_conflicting_daemon_locks_cannot_choose_a_home(self):
+        files = "".join(f"n/{home}/tmp/arg0-macos/codex-arg0123456/.lock\n"
+                        for home in ("one", "two"))
+        with patch.object(tool, "run", return_value=files):
+            with self.assertRaisesRegex(ValueError, "single local Codex home"):
+                tool.identify("block", 123, A)
 
     def test_identical_titles_need_unique_reply(self):
         with tempfile.TemporaryDirectory() as d:
