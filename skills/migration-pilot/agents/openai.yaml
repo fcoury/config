@@ -1,6 +1,0 @@
-interface:
-  display_name: "Migration Pilot"
-  short_description: "Test a small code migration before scaling it"
-  default_prompt: "Use $migration-pilot to assess whether this project can verify a migration and recommend a bounded trial."
-policy:
-  allow_implicit_invocation: false

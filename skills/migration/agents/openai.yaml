@@ -1,0 +1,6 @@
+interface:
+  display_name: "Migration"
+  short_description: "Assess, pilot, expand and verify code migrations"
+  default_prompt: "Use $migration assess to evaluate this migration and propose a small, verifiable pilot."
+policy:
+  allow_implicit_invocation: false
